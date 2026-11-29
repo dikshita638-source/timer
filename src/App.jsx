@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Dashboard from './components/Dashboard.jsx';
 import FocusMode from './components/FocusMode.jsx';
 import MiniTimer from './components/MiniTimer.jsx';
+import FloatingTimer from './components/FloatingTimer.jsx';
 import SettingsModal from './components/SettingsModal.jsx';
 import {
   DEFAULT_SETTINGS,
@@ -27,6 +28,14 @@ function writeStoredObject(key, value) {
   } catch {
     return;
   }
+}
+
+function supportsDocumentPictureInPicture() {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.documentPictureInPicture) &&
+    typeof window.documentPictureInPicture.requestWindow === 'function'
+  );
 }
 
 function formatDateKey(date) {
@@ -114,9 +123,15 @@ export default function App() {
   const [dailyProgress, setDailyProgress] = useState(loadProgress);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isMinimized, setIsMinimized] = useState(false);
+  const [pipWindow, setPipWindow] = useState(null);
+  const [isFloating, setIsFloating] = useState(false);
 
   const audioContextRef = useRef(null);
   const completionHandledRef = useRef(false);
+  const deadlineRef = useRef(null);
+  const pipWindowRef = useRef(null);
+  const pipRequestRef = useRef(false);
+  const minimizeIntentRef = useRef(false);
 
   const progress = durationSeconds > 0 ? (durationSeconds - remainingSeconds) / durationSeconds : 0;
 
@@ -160,40 +175,13 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    writeStoredObject(SETTINGS_KEY, settings);
-  }, [settings]);
-
-  useEffect(() => {
-    writeStoredObject(PROGRESS_KEY, dailyProgress);
-  }, [dailyProgress]);
-
-  useEffect(() => {
-    const intervalId = window.setInterval(() => {
-      setDailyProgress((current) => {
-        const updated = ensureToday(current);
-        return updated === current ? current : updated;
-      });
-    }, 60_000);
-
-    return () => window.clearInterval(intervalId);
-  }, []);
-
-  useEffect(() => {
-    if (!isRunning) return;
-
-    const intervalId = window.setInterval(() => {
-      setRemainingSeconds((current) => Math.max(0, current - 1));
-    }, 1000);
-
-    return () => window.clearInterval(intervalId);
-  }, [isRunning]);
-
-  useEffect(() => {
-    if (!isRunning || remainingSeconds !== 0 || completionHandledRef.current) return;
+  const completeSession = useCallback(() => {
+    if (completionHandledRef.current) return;
 
     completionHandledRef.current = true;
+    deadlineRef.current = null;
     setIsRunning(false);
+    setRemainingSeconds(0);
     setMessage(`> ${SESSION_NAMES[session]} session complete`);
     playCompletionSound();
 
@@ -225,7 +213,63 @@ export default function App() {
         };
       });
     }
-  }, [isRunning, remainingSeconds, session, durationSeconds, playCompletionSound]);
+  }, [durationSeconds, playCompletionSound, session]);
+
+  const syncTimerToDeadline = useCallback(() => {
+    const deadline = deadlineRef.current;
+    if (deadline == null) return;
+
+    const nextRemaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    setRemainingSeconds((current) => (current === nextRemaining ? current : nextRemaining));
+  }, []);
+
+  useEffect(() => {
+    writeStoredObject(SETTINGS_KEY, settings);
+  }, [settings]);
+
+  useEffect(() => {
+    writeStoredObject(PROGRESS_KEY, dailyProgress);
+  }, [dailyProgress]);
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      setDailyProgress((current) => {
+        const updated = ensureToday(current);
+        return updated === current ? current : updated;
+      });
+    }, 60_000);
+
+    return () => window.clearInterval(intervalId);
+  }, []);
+
+  useEffect(() => {
+    if (!isRunning) return;
+
+    if (deadlineRef.current == null) {
+      deadlineRef.current = Date.now() + remainingSeconds * 1000;
+    }
+
+    syncTimerToDeadline();
+
+    const intervalId = window.setInterval(syncTimerToDeadline, 250);
+    const handleVisibilityChange = () => {
+      if (!document.hidden) syncTimerToDeadline();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', syncTimerToDeadline);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', syncTimerToDeadline);
+    };
+  }, [isRunning, syncTimerToDeadline]);
+
+  useEffect(() => {
+    if (!isRunning || remainingSeconds !== 0) return;
+    completeSession();
+  }, [completeSession, isRunning, remainingSeconds]);
 
   useEffect(() => {
     const handleFullscreenChange = () => {
@@ -245,38 +289,110 @@ export default function App() {
     };
   }, []);
 
+  const handleFloatingClose = useCallback(() => {
+    pipWindowRef.current = null;
+    setPipWindow(null);
+    setIsFloating(false);
+  }, []);
+
+  const closePipWindow = useCallback(() => {
+    const win = pipWindowRef.current;
+    handleFloatingClose();
+
+    if (win && !win.closed) {
+      try {
+        win.close();
+      } catch {
+        return;
+      }
+    }
+  }, [handleFloatingClose]);
+
+  const pauseTimer = useCallback(() => {
+    const deadline = deadlineRef.current;
+    if (deadline == null) return;
+
+    const nextRemaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    deadlineRef.current = null;
+
+    if (nextRemaining === 0) {
+      completeSession();
+      return;
+    }
+
+    setIsRunning(false);
+    setRemainingSeconds(nextRemaining);
+  }, [completeSession]);
+
   const startFocus = useCallback(() => {
+    minimizeIntentRef.current = false;
+    closePipWindow();
     setView('focus');
     setIsMinimized(false);
     setMessage('');
 
     if (session !== 'focus' || remainingSeconds === 0) {
+      const nextDuration = settings.focus * 60;
       setSession('focus');
-      setDurationSeconds(settings.focus * 60);
-      setRemainingSeconds(settings.focus * 60);
+      setDurationSeconds(nextDuration);
+      setRemainingSeconds(nextDuration);
+      deadlineRef.current = Date.now() + nextDuration * 1000;
+      completionHandledRef.current = false;
+    } else if (!isRunning) {
+      deadlineRef.current = Date.now() + remainingSeconds * 1000;
       completionHandledRef.current = false;
     }
 
     setIsRunning(true);
-  }, [session, remainingSeconds, settings]);
+  }, [closePipWindow, isRunning, remainingSeconds, session, settings]);
 
   const exitFocus = useCallback(() => {
     setView('dashboard');
   }, []);
 
-  const minimizeTimer = useCallback(() => {
+  const minimizeTimer = useCallback(async () => {
     setView('dashboard');
     setIsMinimized(true);
+    minimizeIntentRef.current = true;
+
+    if (pipWindowRef.current || pipRequestRef.current || !supportsDocumentPictureInPicture()) {
+      return;
+    }
+
+    pipRequestRef.current = true;
+
+    try {
+      const win = await window.documentPictureInPicture.requestWindow({
+        width: 320,
+        height: 300,
+      });
+
+      if (!minimizeIntentRef.current || !win || win.closed) {
+        if (win && !win.closed) win.close();
+        return;
+      }
+
+      pipWindowRef.current = win;
+      setPipWindow(win);
+      setIsFloating(true);
+    } catch {
+      setIsFloating(false);
+    } finally {
+      pipRequestRef.current = false;
+    }
   }, []);
 
   const restoreTimer = useCallback(() => {
+    minimizeIntentRef.current = false;
     setIsMinimized(false);
     setView('focus');
-  }, []);
+    window.setTimeout(closePipWindow, 0);
+  }, [closePipWindow]);
 
   const selectSession = useCallback(
     (nextSession) => {
       const nextDuration = settings[nextSession] * 60;
+      deadlineRef.current = null;
       setSession(nextSession);
       setDurationSeconds(nextDuration);
       setRemainingSeconds(nextDuration);
@@ -288,6 +404,7 @@ export default function App() {
   );
 
   const resetTimer = useCallback(() => {
+    deadlineRef.current = null;
     setRemainingSeconds(durationSeconds);
     setIsRunning(false);
     setMessage('');
@@ -296,18 +413,17 @@ export default function App() {
 
   const toggleTimer = useCallback(() => {
     if (isRunning) {
-      setIsRunning(false);
+      pauseTimer();
       return;
     }
 
-    if (remainingSeconds === 0) {
-      setRemainingSeconds(durationSeconds);
-    }
-
+    const nextRemaining = remainingSeconds === 0 ? durationSeconds : remainingSeconds;
+    deadlineRef.current = Date.now() + nextRemaining * 1000;
+    setRemainingSeconds(nextRemaining);
     setMessage('');
     completionHandledRef.current = false;
     setIsRunning(true);
-  }, [isRunning, remainingSeconds, durationSeconds]);
+  }, [durationSeconds, isRunning, pauseTimer, remainingSeconds]);
 
   const toggleFullscreen = useCallback(async () => {
     try {
@@ -328,6 +444,7 @@ export default function App() {
   const saveSettings = useCallback(
     (nextSettings) => {
       const nextDuration = nextSettings[session] * 60;
+      deadlineRef.current = null;
       setSettings(nextSettings);
       setDurationSeconds(nextDuration);
       setRemainingSeconds(nextDuration);
@@ -345,6 +462,7 @@ export default function App() {
 
       if (!isRunning && (remainingSeconds === durationSeconds || remainingSeconds === 0)) {
         const nextDuration = nextSettings[session] * 60;
+        deadlineRef.current = null;
         setDurationSeconds(nextDuration);
         setRemainingSeconds(nextDuration);
         completionHandledRef.current = false;
@@ -392,7 +510,22 @@ export default function App() {
         />
       )}
 
-      {isMinimized && (
+      {pipWindow && isFloating && (
+        <FloatingTimer
+          pipWindow={pipWindow}
+          session={session}
+          remainingSeconds={remainingSeconds}
+          isRunning={isRunning}
+          message={message}
+          primaryLabel={primaryLabel}
+          onToggleTimer={toggleTimer}
+          onRestore={restoreTimer}
+          onSyncTimer={syncTimerToDeadline}
+          onClose={handleFloatingClose}
+        />
+      )}
+
+      {isMinimized && !isFloating && (
         <MiniTimer
           session={session}
           remainingSeconds={remainingSeconds}
